@@ -1,0 +1,94 @@
+# Diagnostic build of mozc_server for Meltype v1.9.0. For a fork only.
+# No package, no signing, no release.
+name: mozc-diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      MELTYPE_SHA: 0d21f85f6fd31bbf02d48b0dd70bc286d448ace2 # v1.9.0
+    steps:
+      - name: Checkout diag patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Checkout Meltype v1.9.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.MELTYPE_SHA }}
+          path: meltype
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Bazelisk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = 'v1.29.0'
+          $expected = '092a8738d5b41aae7a85c42cc961b1034e3389aba43ffc20c0fabda7b43e095b'
+          New-Item -ItemType Directory -Force -Path C:\tools | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/bazelbuild/bazelisk/releases/download/$version/bazelisk-windows-amd64.exe" -OutFile C:\tools\bazelisk.exe
+          $actual = (Get-FileHash C:\tools\bazelisk.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Bazelisk hash mismatch: $actual" }
+
+      - name: Append diag patch to mozc.patch (runner only)
+        shell: bash
+        run: tr -d '\r' < diag/.github/diag/mozc-diag.patch >> meltype/native/mozc/mozc.patch
+
+      - name: Build
+        shell: powershell
+        working-directory: meltype
+        run: .\native\mozc\Build-Mozc.ps1 -MozcSource C:\mozc -Python python -Bazelisk C:\tools\bazelisk.exe
+
+      - name: Collect binaries, licenses and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/artifact"
+          mkdir -p "$out/bin" "$out/source"
+          cp -r meltype/native/mozc/bin/. "$out/bin/"
+          cp meltype/LICENSE "$out/LICENSE-Meltype-GPL-3.0.txt"
+          cp meltype/THIRD-PARTY-NOTICES.md "$out/"
+
+          # Meltype source (committed files). The combined patch is added next to it.
+          git -C meltype archive --format=tar.gz -o "$out/source/meltype-v1.9.0.tar.gz" HEAD
+          cp meltype/native/mozc/mozc.patch "$out/source/mozc-with-diag.patch"
+          cp diag/.github/diag/mozc-diag.patch diag/.github/workflows/mozc-diag.yml "$out/source/"
+
+          # Patched Mozc source with submodules, plus generated dictionaries.
+          (
+            cd /c/mozc
+            git -c core.quotepath=off ls-files --recurse-submodules > /tmp/files.txt
+            ls src/data/dictionary_oss/dictionary_ut.txt src/data/dictionary_oss/dictionary_meltype.txt >> /tmp/files.txt
+            tar -czf "$(cygpath -u "$out")/source/mozc-patched.tar.gz" -T /tmp/files.txt
+            tar -czf "$(cygpath -u "$out")/source/mozc-ut-inputs.tar.gz" ut-dictionaries
+          )
+
+          cat > "$out/NOTICE-DIAG.txt" <<EOT
+          DIAGNOSTIC BUILD. NOT AN OFFICIAL MELTYPE RELEASE.
+          Base: Meltype $MELTYPE_SHA (v1.9.0), modified on $(date -u +%Y-%m-%d).
+          Change: source/mozc-diag.patch (extra log output in mozc_server).
+          Licenses: see LICENSE-Meltype-GPL-3.0.txt, THIRD-PARTY-NOTICES.md and bin/MOZC-*.
+          No warranty.
+          EOT
+
+          (cd "$out" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meltype-mozc-diag-x64
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 3
