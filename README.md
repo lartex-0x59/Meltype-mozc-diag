@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Unofficial diagnostic fork. Not an official Meltype release.**
+> Modified on 2026-12-29, based on Meltype v1.9.0.
+> Changes: added `.github/diag/mozc-diag.patch` and `.github/workflows/mozc-diag.yml`
+> to add diagnostic logging to `mozc_server` on Windows.
+> For troubleshooting only. License: GPL-3.0-or-later (see `LICENSE`).
+> The content below is the original README of the upstream project.
+
+<p align="center">
+  <img src="docs/images/logo.png" alt="Meltype" width="480"><br>
+
 <p align="center">
   <img src="docs/images/logo.png" alt="Meltype" width="480"><br>
   <sub>Logo by <a href="https://github.com/Crysta1221">@Crysta1221</a></sub>
