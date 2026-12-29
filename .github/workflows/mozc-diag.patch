@@ -1,0 +1,215 @@
+diff --git a/src/.bazelrc b/src/.bazelrc
+index 71a187a..82998a9 100644
+--- a/src/.bazelrc
++++ b/src/.bazelrc
+@@ -31,7 +31,7 @@ build:stable_channel --define CHANNEL=stable
+ 
+ ## Release build
+ build:release_build --compilation_mode=opt
+-build:release_build --copt=-DABSL_MIN_LOG_LEVEL=100
++build:release_build --copt=-DABSL_MIN_LOG_LEVEL=0
+ 
+ ## Clang-cl toolchain for Windows
+ build:windows_env --extra_toolchains=@local_config_cc//:cc-toolchain-arm64_windows-clang-cl
+diff --git a/src/base/BUILD.bazel b/src/base/BUILD.bazel
+index d8ebba5..7e32f1b 100644
+--- a/src/base/BUILD.bazel
++++ b/src/base/BUILD.bazel
+@@ -58,6 +58,9 @@ mozc_cc_library(
+         ":port",
+         ":system_util",
+         "@com_google_absl//absl/flags:flag",
++        "@com_google_absl//absl/log",
++        "@com_google_absl//absl/log:log_sink_registry",
++        "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:string_view",
+     ] + mozc_select(
+         android = ["//base"],
+diff --git a/src/base/init_mozc.cc b/src/base/init_mozc.cc
+index aa2f720..c11a361 100644
+--- a/src/base/init_mozc.cc
++++ b/src/base/init_mozc.cc
+@@ -42,6 +42,9 @@
+ 
+ #include "absl/flags/flag.h"
+ #include "absl/flags/parse.h"
++#include "absl/log/log.h"
++#include "absl/log/log_sink_registry.h"
++#include "absl/strings/str_cat.h"
+ #include "base/file_util.h"
+ #include "base/log_file.h"
+ 
+@@ -67,6 +70,16 @@ namespace {
+ LONG CALLBACK ExitProcessExceptionFilter(EXCEPTION_POINTERS* ExceptionInfo) {
+   // Currently, we haven't found a good way to perform both
+   // "send mininump" and "exit the process gracefully".
++  // Diag build: record the exception before the exit with code -1.
++  const EXCEPTION_RECORD* record = ExceptionInfo->ExceptionRecord;
++  const auto address = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
++  const auto base =
++      reinterpret_cast<uintptr_t>(::GetModuleHandleW(nullptr));
++  LOG(ERROR) << "[diag] unhandled exception code=0x"
++             << absl::StrCat(absl::Hex(record->ExceptionCode))
++             << " address=0x" << absl::StrCat(absl::Hex(address))
++             << " exe_base=0x" << absl::StrCat(absl::Hex(base));
++  absl::FlushLogSinks();
+   ::ExitProcess(static_cast<UINT>(-1));
+   return EXCEPTION_EXECUTE_HANDLER;
+ }
+@@ -114,6 +127,8 @@ void InitMozc(const char* arg0, int* argc, char*** argv) {
+   }
+   ParseCommandLineFlags(*argc, *argv);
+   RegisterLogFileSink(GetLogFilePathFromProgramName(program_name));
++  LOG(INFO) << "[diag] log started. profile="
++            << SystemUtil::GetUserProfileDirectory();
+ }
+ 
+ }  // namespace mozc
+diff --git a/src/base/log_file.cc b/src/base/log_file.cc
+index 50b0f0e..3a81477 100644
+--- a/src/base/log_file.cc
++++ b/src/base/log_file.cc
+@@ -39,16 +39,37 @@
+ #include "absl/synchronization/mutex.h"
+ #include "base/file_stream.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++#endif  // _WIN32
++
+ namespace mozc {
+ namespace {
+ 
+ class LogFileSink : public absl::LogSink {
+  public:
+-  explicit LogFileSink(const std::string& path) : file_(path) {}
++  // Diag build: append, so a retry does not erase the last log.
++  explicit LogFileSink(const std::string& path)
++      : file_(path, std::ios::out | std::ios::app) {
++#ifdef _WIN32
++    // Diag build: if the profile folder is not writable, use %TEMP%.
++    if (!file_.is_open()) {
++      wchar_t temp[MAX_PATH + 1] = {};
++      if (::GetTempPathW(MAX_PATH, temp) != 0) {
++        const std::wstring fallback =
++            std::wstring(temp) + L"meltype-mozc-diag.log";
++        file_.clear();
++        file_.std::ofstream::open(fallback.c_str(),
++                                  std::ios::out | std::ios::app);
++      }
++    }
++#endif  // _WIN32
++  }
+ 
+   void Send(const absl::LogEntry& entry) override {
+     absl::MutexLock lock(mutex_);
+     file_ << entry.text_message_with_prefix_and_newline();
++    file_.flush();  // Diag build: keep the last lines on a crash.
+   }
+ 
+   void Flush() override {
+@@ -64,10 +85,10 @@ class LogFileSink : public absl::LogSink {
+ }  // namespace
+ 
+ void RegisterLogFileSink(const std::string& path) {
+-#if !defined(NDEBUG) && !defined(__ANDROID__)
++#if !defined(__ANDROID__)
+   absl::InitializeLog();
+   absl::AddLogSink(new LogFileSink(path));
+-#endif  // !NDEBUG && !__ANDROID__
++#endif  // !__ANDROID__
+ }
+ 
+ }  // namespace mozc
+diff --git a/src/base/process_mutex.cc b/src/base/process_mutex.cc
+index a1f79df..bfc1426 100644
+--- a/src/base/process_mutex.cc
++++ b/src/base/process_mutex.cc
+@@ -110,6 +110,7 @@ bool ProcessMutex::LockAndWriteInternal(const absl::string_view message) {
+   wil::unique_hlocal_security_descriptor security_descriptor =
+       WinSandbox::MakeSecurityDescriptor(WinSandbox::kSharableFileForRead);
+   if (!security_descriptor) {
++    LOG(ERROR) << "[diag] MakeSecurityDescriptor failed for lock file";
+     return false;
+   }
+   SECURITY_ATTRIBUTES security_attributes = {
+@@ -122,7 +123,10 @@ bool ProcessMutex::LockAndWriteInternal(const absl::string_view message) {
+                               CREATE_ALWAYS, kAttribute, nullptr));
+ 
+   if (!handle_.is_valid()) {
+-    MOZC_VLOG(1) << "already locked";
++    // Diag build: read the error before any other call.
++    const DWORD error = ::GetLastError();
++    LOG(ERROR) << "[diag] CreateFileW failed. file=" << filename_
++               << " error=" << error;
+     return false;
+   }
+ 
+diff --git a/src/server/mozc_server.cc b/src/server/mozc_server.cc
+index eda5d51..f875f55 100644
+--- a/src/server/mozc_server.cc
++++ b/src/server/mozc_server.cc
+@@ -98,6 +98,7 @@ int MozcServer::Run() {
+     LOG(INFO) << "Mozc Server is already running";
+     return -1;
+   }
++  LOG(INFO) << "[diag] server lock acquired";
+ 
+   {
+     std::unique_ptr<mozc::SessionServer> session_server =
+@@ -108,6 +109,7 @@ int MozcServer::Run() {
+       LOG(ERROR) << "SessionServer initialization failed";
+       return -1;
+     }
++    LOG(INFO) << "[diag] SessionServer ready. entering loop";
+ 
+ #if defined(_WIN32)
+     // On Windows, ShutdownSessionCallback is not called intentionally in order
+@@ -125,6 +127,7 @@ int MozcServer::Run() {
+ #endif  // defined(_WIN32)
+   }
+ 
++  LOG(INFO) << "[diag] server loop ended";
+   return 0;
+ }
+ 
+diff --git a/src/session/session_server.cc b/src/session/session_server.cc
+index da4069b..3e74fdb 100644
+--- a/src/session/session_server.cc
++++ b/src/session/session_server.cc
+@@ -81,6 +81,10 @@ SessionServer::SessionServer()
+ }
+ 
+ bool SessionServer::Connected() const {
++  // Diag build: show which part is not ready.
++  LOG(INFO) << "[diag] handler_available="
++            << (session_handler_ && session_handler_->IsAvailable())
++            << " ipc_connected=" << IPCServer::Connected();
+   return (session_handler_ && session_handler_->IsAvailable() &&
+           IPCServer::Connected());
+ }
+diff --git a/src/base/system_util.cc b/src/base/system_util.cc
+index 2a6b0dc..f4b12ed 100644
+--- a/src/base/system_util.cc
++++ b/src/base/system_util.cc
+@@ -170,9 +170,20 @@ void UserProfileDirectoryImpl::SetDir(const std::string& dir) {
+ std::string UserProfileDirectoryImpl::GetUserProfileDirectory() const {
+   // Meltype: the profile (and the IPC key file in it) is Meltype's own, not
+   // that of a Mozc the user installed.
++#ifdef _WIN32
++  // Fix: read the value as UTF-16. getenv() returns ANSI code page text,
++  // which breaks a path with non-ASCII characters.
++  wchar_t value[32768];
++  const DWORD length = ::GetEnvironmentVariableW(
++      L"MELTYPE_MOZC_PROFILE", value, static_cast<DWORD>(std::size(value)));
++  if (length > 0 && length < std::size(value)) {
++    return win32::WideToUtf8(std::wstring_view(value, length));
++  }
++#else   // _WIN32
+   if (std::string dir = Environ::GetEnv("MELTYPE_MOZC_PROFILE"); !dir.empty()) {
+     return dir;
+   }
++#endif  // _WIN32
+   if constexpr (port::IsChromeos()) {
+     // TODO(toka): Must use passed in user profile dir which passed in. If mojo
+     // platform the user profile is determined on runtime.
