@@ -8,9 +8,6 @@
 
 <p align="center">
   <img src="docs/images/logo.png" alt="Meltype" width="480"><br>
-
-<p align="center">
-  <img src="docs/images/logo.png" alt="Meltype" width="480"><br>
   <sub>Logo by <a href="https://github.com/Crysta1221">@Crysta1221</a></sub>
 </p>
 
